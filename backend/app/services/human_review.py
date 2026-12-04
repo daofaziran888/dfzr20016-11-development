@@ -13,11 +13,18 @@ class HumanReviewService(BaseModuleService):
     ENTITY = "复核记录"
     OPERATION_TERM = "提交复核"
     ACTION_HOLD = None
-    LIST_FIELDS = ["原预测分类", "人工判定", "修正原因", "复核人", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["原预测分类", "人工判定", "修正原因", "复核人", "咨询编号", "登记编号", "负责人", "生效版本", "备注说明"]
     REQUIRED_FIELDS = ["原预测分类", "人工判定", "修正原因"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"提交复核": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
+
+    def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+        entry, missing = super()._create_entry(values)
+        if entry is not None:
+            entry["咨询编号"] = entry.get("咨询编号") or ""
+            entry["登记编号"] = entry.get("登记编号") or f"HUMA-{entry['id']:04d}"
+        return entry, missing
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         """重写 run_action，将本模块修改与跨模块反馈分开。"""
@@ -39,6 +46,24 @@ class HumanReviewService(BaseModuleService):
             return None, f"动作「{action}」不在可执行范围内"
 
         if action == "提交复核":
+            inquiry_no = entry.get("咨询编号", "")
+            if inquiry_no:
+                # 确认唯一：同一笔咨询已有已确认人工结论时不得重复确认
+                for row in store.rows("no_topic_receipt"):
+                    if (row.get("咨询编号") == inquiry_no
+                            and row.get("status") == "已确认"):
+                        return None, (
+                            f"咨询{inquiry_no}已由回执{row.get('回执编号')}确认，"
+                            "实际确认须唯一，本次复核提交被拒绝"
+                        )
+                for row in store.rows("human_review"):
+                    if (row["id"] != entry["id"]
+                            and row.get("咨询编号") == inquiry_no
+                            and row.get("status") == "已确认"):
+                        return None, (
+                            f"咨询{inquiry_no}已由复核{row.get('登记编号')}确认，"
+                            "实际确认须唯一，本次复核提交被拒绝"
+                        )
             if entry.get("人工判定") != entry.get("原预测分类"):
                 entry["abnormal"] = True
             else:

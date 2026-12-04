@@ -53,17 +53,36 @@ class IntentPredictService(BaseModuleService):
     ENTITY = "预测结果"
     OPERATION_TERM = "确认预测"
     ACTION_HOLD = None
-    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "咨询编号", "登记编号", "负责人", "生效版本", "备注说明"]
     REQUIRED_FIELDS = ["原始咨询", "预测分类", "置信度分数"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"确认预测": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
+    @staticmethod
+    def _empty_result(version: str) -> dict[str, Any]:
+        """空态结果：本次未得出任何有效候选，分类与分数留空，不用示例类别或零分主题补齐。"""
+        return {
+            "预测分类": None,
+            "置信度分数": None,
+            "参考样本": None,
+            "需人工复核": True,
+            "空态": True,
+            "主题目录版本": version,
+            "候选分类": [],
+        }
+
     def predict_intent(self, text: str) -> dict[str, Any]:
-        """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。"""
+        """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。
+
+        无可用主题或全部候选零分时返回空态；已得出候选时返回候选分类列表，
+        并记录本次使用的主题目录版本。
+        """
+        from app.services.category import CategoryService
+        version = CategoryService.catalog_version()
         text = text.strip()
         if len(text) < 2:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return self._empty_result(version)
 
         # 收集所有已确认的意图类别及其关键词
         categories = [
@@ -71,7 +90,7 @@ class IntentPredictService(BaseModuleService):
             if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
         ]
         if not categories:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return self._empty_result(version)
 
         # 收集已确认关键词库
         keywords = [
@@ -120,7 +139,7 @@ class IntentPredictService(BaseModuleService):
                     examples.append((corrected, reason))
 
         if not examples:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return self._empty_result(version)
 
         # TF-IDF 计算
         documents = [_tokenize(sample) for _, sample in examples]
@@ -139,8 +158,10 @@ class IntentPredictService(BaseModuleService):
                 scores[label] = (sim, sample)
 
         ranked = sorted(scores, key=lambda lbl: scores[lbl][0], reverse=True)
+        # 只保留真正得分的候选：零分主题不算有效候选，不能拿来补齐当次结果
+        ranked = [lbl for lbl in ranked if scores[lbl][0] > 0]
         if not ranked:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return self._empty_result(version)
 
         best_label = ranked[0]
         best_score, best_sample = scores[best_label]
@@ -158,6 +179,9 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            "空态": False,
+            "主题目录版本": version,
+            "候选分类": ranked[:3],
         }
 
     def compute_model_stats(self) -> dict[str, Any]:

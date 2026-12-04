@@ -19,6 +19,7 @@ from app.services.sla import SlaService
 from app.services.quality import QualityService
 from app.services.knowledge import KnowledgeService
 from app.services.label_tool import LabelToolService
+from app.services.no_topic_receipt import NoTopicReceiptService
 from app.services.threshold import ThresholdService
 
 SERVICES: dict[str, BaseModuleService] = {
@@ -39,6 +40,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "quality": QualityService(),
     "knowledge": KnowledgeService(),
     "label_tool": LabelToolService(),
+    "no_topic_receipt": NoTopicReceiptService(),
     "threshold": ThresholdService(),
 }
 

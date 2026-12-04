@@ -433,12 +433,233 @@ class TestThresholdService:
         assert ThresholdService().get_effective_threshold("min_confidence") is None
 
 
+class TestNoTopicReceipt:
+    """无主题办理回执：空态区分、幂等、确认唯一、补算不更写人工结论。"""
+
+    def _register_inquiry(self, text="换了手机号收不到登录验证码"):
+        from app.services.inquiry import InquiryService
+        entry, missing = InquiryService().create_entry({
+            "用户编号": "USR-T9", "咨询内容": text,
+            "咨询渠道": "在线客服", "负责人": "客服甲",
+        })
+        assert not missing
+        return entry
+
+    def test_empty_state_when_no_category(self, isolated_store):
+        """无可用主题时预测为空态：无候选、无分数，不用示例类别或零分补齐。"""
+        from app.services.intent_predict import IntentPredictService
+        result = IntentPredictService().predict_intent("账户登录不上怎么办")
+        assert result["空态"] is True
+        assert result["预测分类"] is None
+        assert result["置信度分数"] is None
+        assert result["候选分类"] == []
+        assert result["主题目录版本"] == "CATV-0000"
+        assert result["需人工复核"] is True
+
+    def test_zero_score_topic_not_filled(self, isolated_store):
+        """有主题但全部零分时仍为空态，不能拿零分主题补齐当次结果。"""
+        from app.services.intent_predict import IntentPredictService
+        _seed_row("category", 类别名称="播放体验", 关键词集="播放,视频", 启用状态="已启用",
+                  status="已确认", 优先级="1", 登记编号="C11", 负责人="t",
+                  生效版本="v1", 备注说明="")
+        result = IntentPredictService().predict_intent("今天心情很不好")
+        assert result["空态"] is True
+        assert result["预测分类"] is None
+        assert result["候选分类"] == []
+
+    def test_inquiry_without_topic_creates_receipt(self, isolated_store):
+        """登记无主题咨询：自动生成空态预测、复核待办和办理回执，按编号关联。"""
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        preds = [r for r in store.rows("intent_predict") if r.get("咨询编号") == inquiry_no]
+        assert len(preds) == 1
+        assert preds[0]["预测分类"] == "" and preds[0]["置信度分数"] == ""
+        reviews = [r for r in store.rows("human_review") if r.get("咨询编号") == inquiry_no]
+        assert len(reviews) == 1
+        receipts = [r for r in store.rows("no_topic_receipt") if r.get("咨询编号") == inquiry_no]
+        assert len(receipts) == 1
+        assert receipts[0]["主题目录版本"] == "CATV-0000"
+        assert receipts[0]["关联复核编号"] == reviews[0]["登记编号"]
+
+    def test_retry_does_not_duplicate_todos(self, isolated_store):
+        """回包中断后重试：同一笔咨询不新增有效待办。"""
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        before = {m: len(store.rows(m)) for m in ("intent_predict", "human_review", "no_topic_receipt")}
+        # 模拟刷新/重试：用同一登记编号再走一次自动流程
+        from app.services.inquiry import InquiryService
+        InquiryService()._auto_predict(inquiry)
+        # 回执登记幂等：甲重复提交同一咨询的回执
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        svc = NoTopicReceiptService()
+        first, _ = svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        second, _ = svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        assert first["id"] == second["id"]
+        after = {m: len(store.rows(m)) for m in ("intent_predict", "human_review", "no_topic_receipt")}
+        assert before == after
+
+    def test_submit_receipt_confirms_linked_review(self, isolated_store):
+        """提交办理：回执确认、关联复核联动确认并保留手工来历、反馈回流标注。"""
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        svc = NoTopicReceiptService()
+        receipt = next(r for r in store.rows("no_topic_receipt") if r.get("咨询编号") == inquiry_no)
+        # 甲领取并提交人工办理类别
+        svc.run_action(receipt["id"], "领取办理")
+        receipt, _ = svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        entry, msg = svc.run_action(receipt["id"], "提交办理")
+        assert entry is not None and entry["status"] == "已确认"
+        review = next(r for r in store.rows("human_review") if r.get("咨询编号") == inquiry_no)
+        assert review["status"] == "已确认"
+        assert review["人工判定"] == "账户登录"
+        assert review["复核人"] == "客服甲"
+        labels = [r for r in store.rows("label_tool") if "HUMA-" in str(r.get("备注说明", ""))]
+        assert labels and labels[-1]["标注类别"] == "账户登录"
+
+    def test_confirmation_must_be_unique(self, isolated_store):
+        """同一笔咨询已有已确认人工结论时，第二笔确认被拒绝。"""
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        svc = NoTopicReceiptService()
+        receipt = next(r for r in store.rows("no_topic_receipt") if r.get("咨询编号") == inquiry_no)
+        svc.run_action(receipt["id"], "领取办理")
+        svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        entry, _ = svc.run_action(receipt["id"], "提交办理")
+        assert entry["status"] == "已确认"
+        # 乙尝试通过复核入口重复确认同一笔咨询
+        review = next(r for r in store.rows("human_review") if r.get("咨询编号") == inquiry_no)
+        assert review["status"] == "已确认"  # 已联动确认
+        # 伪造一条同咨询的新复核待办，提交时应被拒绝
+        rid = _seed_row("human_review", 原预测分类="", 人工判定="账户安全",
+                        修正原因="重复确认", 复核人="客服乙", 咨询编号=inquiry_no,
+                        登记编号="HUMA-9001", 负责人="客服乙", 生效版本="v1", 备注说明="",
+                        status="草稿", pending=True, abnormal=False)
+        from app.services.human_review import HumanReviewService
+        entry2, msg2 = HumanReviewService().run_action(rid, "提交复核")
+        assert entry2 is None
+        assert "唯一" in msg2
+
+    def test_recompute_keeps_manual_result(self, isolated_store):
+        """管理员补齐主题后补算：模型判断补写在回执上，人工结论保留不变。"""
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        svc = NoTopicReceiptService()
+        receipt = next(r for r in store.rows("no_topic_receipt") if r.get("咨询编号") == inquiry_no)
+        svc.run_action(receipt["id"], "领取办理")
+        svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        svc.run_action(receipt["id"], "提交办理")
+        # 管理员补齐主题（新版本目录）
+        _seed_row("category", 类别名称="账户安全", 关键词集="验证码,登录,手机号", 启用状态="已启用",
+                  status="已确认", 优先级="1", 登记编号="C12", 负责人="admin",
+                  生效版本="v1", 备注说明="")
+        _seed_row("keyword_lib", 关键词="手机号收不到验证码", 所属类别="账户安全", 匹配权重="1.0",
+                  status="已确认", 登记编号="K12", 添加日期="2026-12-01",
+                  负责人="admin", 生效版本="v1", 备注说明="")
+        entry, msg = svc.run_action(receipt["id"], "补算预测")
+        assert entry["人工办理类别"] == "账户登录"  # 人工结论不更写
+        assert entry["模型补充分类"] != ""  # 模型判断已补写
+        assert entry["主题目录版本"] == "CATV-0000"  # 受理时版本保留
+        assert entry["生效版本"] != "CATV-0000"  # 补算使用新目录版本
+        preds = [r for r in store.rows("intent_predict") if r.get("咨询编号") == inquiry_no]
+        assert len(preds) == 2  # 两次处理各留一条记录
+        assert preds[-1]["生效版本"] != "CATV-0000"
+        assert preds[-1]["pending"] is False  # 人工已确认，仅供比对
+        review = next(r for r in store.rows("human_review") if r.get("咨询编号") == inquiry_no)
+        assert review["人工判定"] == "账户登录"  # 既有人工结果不被更写
+
+    def test_linked_review_conflict_rejected(self, isolated_store):
+        """关联复核已先确认且结论不一致时，回执提交被拒绝，确认须唯一。"""
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        from app.services.human_review import HumanReviewService
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        svc = NoTopicReceiptService()
+        receipt = next(r for r in store.rows("no_topic_receipt") if r.get("咨询编号") == inquiry_no)
+        review = next(r for r in store.rows("human_review") if r.get("咨询编号") == inquiry_no)
+        # 复核入口先确认「账户安全」
+        with store.edit("human_review"):
+            store.find("human_review", review["id"])["人工判定"] = "账户安全"
+        entry, _ = HumanReviewService().run_action(review["id"], "提交复核")
+        assert entry["status"] == "已确认"
+        # 回执以不同结论「账户登录」提交 → 拒绝
+        svc.run_action(receipt["id"], "领取办理")
+        svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        entry2, msg2 = svc.run_action(receipt["id"], "提交办理")
+        assert entry2 is None
+        assert "唯一" in msg2
+        # 回执改为相同结论「账户安全」→ 属同一结论链，允许补齐确认
+        with store.edit("no_topic_receipt"):
+            store.find("no_topic_receipt", receipt["id"])["人工办理类别"] = "账户安全"
+        entry3, _ = svc.run_action(receipt["id"], "提交办理")
+        assert entry3 is not None and entry3["status"] == "已确认"
+
+    def test_handling_overview_explains_conflict(self, isolated_store):
+        """办理总览：甲已受理且模型有新提议时，说明甲仍可完成、确认须唯一。"""
+        from app.services.no_topic_receipt import NoTopicReceiptService
+        from app.store import store
+        inquiry = self._register_inquiry()
+        inquiry_no = inquiry["登记编号"]
+        svc = NoTopicReceiptService()
+        receipt = next(r for r in store.rows("no_topic_receipt")
+                       if r.get("咨询编号") == inquiry_no)
+        svc.run_action(receipt["id"], "领取办理")
+        svc.create_entry({
+            "咨询编号": inquiry_no, "原咨询文本": inquiry["咨询内容"],
+            "受理人": "客服甲", "人工办理类别": "账户登录",
+        })
+        # 乙取得模型建议（管理员补齐主题后补算）
+        _seed_row("category", 类别名称="账户安全", 关键词集="验证码,登录,手机号", 启用状态="已启用",
+                  status="已确认", 优先级="1", 登记编号="C13", 负责人="admin",
+                  生效版本="v1", 备注说明="")
+        _seed_row("keyword_lib", 关键词="手机号收不到验证码", 所属类别="账户安全", 匹配权重="1.0",
+                  status="已确认", 登记编号="K13", 添加日期="2026-12-01",
+                  负责人="admin", 生效版本="v1", 备注说明="")
+        svc.run_action(receipt["id"], "补算预测")
+        overview = NoTopicReceiptService.handling_overview(inquiry_no)
+        assert overview["确认唯一"] is True
+        assert overview["模型新提议"] is not None
+        assert "客服甲" in overview["说明"] and "仍可完成" in overview["说明"]
+        assert overview["等待中"], "应能查到哪一笔在等待"
+        # 甲完成确认后，说明变为已办结
+        svc.run_action(receipt["id"], "提交办理")
+        overview = NoTopicReceiptService.handling_overview(inquiry_no)
+        assert overview["确认唯一"] is False
+        assert "已完成人工确认" in overview["说明"]
+
+
 class TestSeedData:
 
     def test_seed_data_has_all_modules(self, isolated_store):
         from app.store import store
         names = store.module_names()
-        assert len(names) == 18
+        assert len(names) == 19
         assert "inquiry" in names
 
     def test_seed_data_has_content(self, isolated_store):

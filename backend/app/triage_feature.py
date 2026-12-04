@@ -208,6 +208,22 @@ def get_model_stats():
     return svc.compute_current_stats()
 
 
+@router_feature.get("/inquiry/{inquiry_id}/handling")
+def inquiry_handling(inquiry_id: int):
+    """咨询办理总览：按编号关联回执、复核与各版本预测。
+
+    可查哪一笔在等待、确认是否唯一、甲是否仍可完成已受理的人工办理，
+    以及采纳结论后推给下一步办理的坐席。
+    """
+    from app.store import store
+    inquiry = store.find("inquiry", inquiry_id)
+    if inquiry is None:
+        raise HTTPException(404, f"咨询记录 {inquiry_id} 不存在或已归档")
+    from app.services.no_topic_receipt import NoTopicReceiptService
+    overview = NoTopicReceiptService.handling_overview(inquiry.get("登记编号", ""))
+    return {"咨询": inquiry, **overview}
+
+
 @router_feature.get("/quality-report")
 def quality_report():
     """获取质检统计数据。"""

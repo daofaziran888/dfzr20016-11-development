@@ -59,3 +59,19 @@ class CategoryService(BaseModuleService):
             row for row in store.rows(self.MODULE)
             if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
         ]
+
+    @staticmethod
+    def catalog_version() -> str:
+        """当前主题目录版本：随已启用类别集合变化，无可用主题时为空目录版本。
+
+        同一笔咨询先后两次处理（如无主题受理与补齐主题后补算）凭版本号区分
+        各自使用的主题目录。
+        """
+        enabled = [
+            row for row in store.rows("category")
+            if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
+        ]
+        if not enabled:
+            return "CATV-0000"
+        max_id = max(int(row.get("id", 0)) for row in enabled)
+        return f"CATV-{len(enabled):02d}-{max_id:04d}"
